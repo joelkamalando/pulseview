@@ -1,0 +1,82 @@
+# Build + sign + upload the PulseView iOS companion to TestFlight.
+#
+# Runs on GitHub's macOS runners (no local Mac needed). Signing is
+# automatic, driven by an App Store Connect API key — see
+# APPLE_WATCH_SETUP.md for the one-time setup and required secrets:
+#   ASC_KEY_ID, ASC_ISSUER_ID, ASC_PRIVATE_KEY_BASE64, APPLE_TEAM_ID
+#
+# NOT YET RUN: written 2026-12-12 before Joel's developer enrollment.
+# Expect first-run fixes (Xcode version, signing, altool behaviour).
+name: iOS companion → TestFlight
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "ios-companion/**"
+      - ".github/workflows/ios-testflight.yml"
+
+jobs:
+  build-upload:
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: ios-companion
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen and generate project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Write App Store Connect API key
+        env:
+          ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
+        run: |
+          mkdir -p ~/.appstoreconnect/private_keys
+          echo "$ASC_PRIVATE_KEY_BASE64" | base64 --decode \
+            > ~/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8
+          chmod 600 ~/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8
+
+      - name: Archive (automatic signing via API key)
+        run: |
+          xcodebuild archive \
+            -project PulseViewCompanion.xcodeproj \
+            -scheme PulseViewCompanion \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/PulseViewCompanion.xcarchive \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath ~/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8 \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER"
+
+      - name: Export IPA
+        run: |
+          sed -i '' "s/__APPLE_TEAM_ID__/${APPLE_TEAM_ID}/" ExportOptions.plist
+          xcodebuild -exportArchive \
+            -archivePath build/PulseViewCompanion.xcarchive \
+            -exportPath build/export \
+            -exportOptionsPlist ExportOptions.plist \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath ~/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8 \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+      - name: Upload to TestFlight
+        run: |
+          xcrun altool --upload-app \
+            -f build/export/PulseViewCompanion.ipa \
+            --type ios \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID"
