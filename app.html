@@ -216,7 +216,9 @@
     }
 
     document.getElementById('steps').textContent = fmt(d.steps_today);
-    var cals = d.calories_today == null ? '\u2014' : Math.round(d.calories_today).toLocaleString('en-US');
+    // Fitbit reports total calories; Apple only pushes active energy.
+    var kcalVal = d.calories_today != null ? d.calories_today : d.active_energy_kcal;
+    var cals = kcalVal == null ? '\u2014' : Math.round(kcalVal).toLocaleString('en-US');
     document.getElementById('cals').innerHTML = cals + '<small> kcal</small>';
 
     var wk = d.workouts_this_week || 0, target = d.plan_target_per_week || 5;
@@ -286,7 +288,9 @@
     document.getElementById('rec-note').textContent =
       (rec && rec.basis && rec.basis.length === 1 && rec.basis[0] === 'hrv')
         ? 'PulseView estimate \u2014 HRV only, sleep pending'
-        : 'PulseView estimate \u2014 not Fitbit\u2019s score';
+        : (d.data_source === 'apple'
+            ? 'PulseView estimate \u2014 Apple Watch data'
+            : 'PulseView estimate \u2014 not Fitbit\u2019s score');
     var hv = d.hrv_today;
     document.getElementById('hrv').innerHTML = (hv && hv.avg_ms != null)
       ? hv.avg_ms + '<small> ms \u00b7 avg ' + (d.hrv_baseline_ms != null ? d.hrv_baseline_ms : '\u2014') + '</small>'
@@ -303,7 +307,8 @@
 
     var t = new Date(d.fetched_at);
     document.getElementById('updated').textContent =
-      'Updated ' + t.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+      'Updated ' + t.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }) +
+      (d.data_source === 'apple' ? ' \u00b7 Apple Watch' : '');
   }
 
   var fails = 0;

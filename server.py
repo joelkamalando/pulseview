@@ -16,6 +16,16 @@ Hosted mode (Render, Phase 3): set env vars and the server adapts —
   persistent disk), PULSEVIEW_KEY (optional access key required as
   ?k= on / and /api/stats).
 
+Apple Watch (Phase 4): a personal iOS companion app reads Apple Health
+(HealthKit) on Joel's iPhone and pushes JSON to POST /api/apple-health
+(same access key, as ?k= or X-PulseView-Key header). /api/stats merges
+it over the Fitbit data: Apple wins per-field while the push is fresh
+(PULSEVIEW_APPLE_FRESH_MINUTES, default 30), heart rate always goes to
+whichever reading is newer, and Fitbit remains the fallback. The last
+payload is kept in memory + APPLE_HEALTH_PATH (best-effort file; on
+Render the disk is ephemeral, but the app re-pushes often so it
+self-heals after a restart).
+
 Tokens are never printed to logs or replies.
 """
 
@@ -46,6 +56,12 @@ REDIRECT_URI = os.environ.get(
     "PULSEVIEW_REDIRECT_URI", f"http://127.0.0.1:{PORT}/oauth/callback")
 # Optional access key: when set, / and /api/stats require ?k=<key>.
 ACCESS_KEY = os.environ.get("PULSEVIEW_KEY") or None
+# Apple Health push storage + freshness window (see Phase 4 note above).
+APPLE_HEALTH_PATH = os.environ.get(
+    "PULSEVIEW_APPLE_HEALTH_PATH",
+    os.path.join(CONFIG_DIR, "apple_health.json"))
+APPLE_FRESH_SECONDS = int(float(
+    os.environ.get("PULSEVIEW_APPLE_FRESH_MINUTES", "30")) * 60)
 TORONTO = ZoneInfo("America/Toronto")
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -595,6 +611,271 @@ def get_stats_cached():
         return data
 
 
+# ------------------------------------------------------- apple health push
+#
+# The iOS companion app POSTs a payload like:
+#   {
+#     "sent_at": "2026-12-12T13:05:00-05:00",
+#     "heart_rate": {"bpm": 72, "at": "2026-12-12T13:04:31-05:00"},
+#     "steps_today": 8432,
+#     "active_energy_kcal": 412.5,
+#     "resting_heart_rate_bpm": 58,
+#     "hrv_ms": 46.2,              // Apple SDNN, latest sample
+#     "hrv_baseline_ms": 41.0,     // optional, phone-computed 7-day avg
+#     "sleep": {"date": "2026-12-12", "bedtime": "...", "wake": "...",
+#               "minutes_asleep": 431,
+#               "stages_min": {"deep": 62, "light": 248, "rem": 96, "awake": 25}},
+#     "sleep_7night_avg_min": 402,
+#     "workouts_today": [{"type": "traditionalStrengthTraining",
+#                         "name": "Strength Training", "start": "...",
+#                         "duration_seconds": 2700, "calories_kcal": 210,
+#                         "avg_hr": 118}],
+#     "workouts_this_week": 3
+#   }
+# Every field is optional; missing fields simply don't override Fitbit.
+
+_apple_lock = threading.Lock()
+_apple_mem = None  # {"received_at": epoch, "payload": {...}}
+
+
+def _num(v, cast=float):
+    try:
+        if v is None or isinstance(v, bool):
+            return None
+        return cast(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_iso(s):
+    """ISO-8601 (Z or offset) -> aware datetime, or None."""
+    if not isinstance(s, str) or not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=TORONTO)
+    return dt
+
+
+def _clean_apple_payload(raw):
+    """Whitelist + coerce the pushed payload; unknown fields are dropped."""
+    if not isinstance(raw, dict):
+        raise ValueError("payload must be a JSON object")
+    out = {}
+    sent = _parse_iso(raw.get("sent_at"))
+    if sent:
+        out["sent_at"] = sent.astimezone(TORONTO).isoformat()
+
+    hr = raw.get("heart_rate")
+    if isinstance(hr, dict):
+        bpm = _num(hr.get("bpm"), int)
+        at = _parse_iso(hr.get("at"))
+        if bpm is not None and at is not None:
+            out["heart_rate"] = {"bpm": bpm, "at": at.astimezone(TORONTO).isoformat()}
+
+    for key, cast in (("steps_today", int), ("active_energy_kcal", float),
+                      ("resting_heart_rate_bpm", int), ("hrv_ms", float),
+                      ("hrv_baseline_ms", float), ("sleep_7night_avg_min", int),
+                      ("workouts_this_week", int)):
+        v = _num(raw.get(key), cast)
+        if v is not None:
+            out[key] = v
+
+    sl = raw.get("sleep")
+    if isinstance(sl, dict):
+        bed, wake = _parse_iso(sl.get("bedtime")), _parse_iso(sl.get("wake"))
+        mins = _num(sl.get("minutes_asleep"), int)
+        if bed and wake and mins is not None:
+            stages = {}
+            raw_stages = sl.get("stages_min") if isinstance(sl.get("stages_min"), dict) else {}
+            for k in ("deep", "light", "rem", "awake"):
+                stages[k] = _num(raw_stages.get(k), int) or 0
+            out["sleep"] = {
+                "date": wake.astimezone(TORONTO).date().isoformat(),
+                "bedtime": bed.astimezone(TORONTO).isoformat(),
+                "wake": wake.astimezone(TORONTO).isoformat(),
+                "minutes_asleep": mins,
+                "stages_min": stages,
+                "main": True,
+            }
+
+    workouts = raw.get("workouts_today")
+    if isinstance(workouts, list):
+        cleaned = []
+        for w in workouts[:20]:
+            if not isinstance(w, dict):
+                continue
+            start = _parse_iso(w.get("start"))
+            if start is None:
+                continue
+            cleaned.append({
+                "type": str(w.get("type") or "workout")[:80],
+                "name": str(w.get("name") or "Workout")[:80],
+                "start": start.astimezone(TORONTO).isoformat(),
+                "duration_seconds": _num(w.get("duration_seconds"), int),
+                "calories_kcal": _num(w.get("calories_kcal"), float),
+                "steps": None,
+                "avg_hr": _num(w.get("avg_hr"), int),
+            })
+        out["workouts_today"] = cleaned
+    return out
+
+
+def save_apple_health(payload):
+    global _apple_mem
+    record = {"received_at": int(time.time()), "payload": payload}
+    with _apple_lock:
+        _apple_mem = record
+    try:
+        os.makedirs(os.path.dirname(APPLE_HEALTH_PATH), exist_ok=True)
+        tmp = APPLE_HEALTH_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(record, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, APPLE_HEALTH_PATH)
+    except OSError:
+        pass  # ephemeral/no disk (Render): memory copy is authoritative
+    return record
+
+
+def load_apple_health():
+    global _apple_mem
+    with _apple_lock:
+        if _apple_mem is not None:
+            return _apple_mem
+    try:
+        with open(APPLE_HEALTH_PATH) as f:
+            record = json.load(f)
+        if isinstance(record, dict) and isinstance(record.get("payload"), dict):
+            with _apple_lock:
+                _apple_mem = record
+            return record
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        pass
+    return None
+
+
+def _recompute_recovery(stats):
+    """Same PulseView estimate as fetch_stats, from the merged fields."""
+    comps = {}
+    hv, baseline = stats.get("hrv_today"), stats.get("hrv_baseline_ms")
+    if hv and hv.get("avg_ms") is not None and baseline:
+        ratio = hv["avg_ms"] / baseline
+        comps["hrv"] = max(0, min(100, int(round((ratio - 0.6) / 0.8 * 100))))
+    if stats.get("sleep"):
+        comps["sleep"] = max(0, min(100, int(round(
+            stats["sleep"]["minutes_asleep"] / 480 * 100))))
+    if not comps:
+        return stats.get("recovery")
+    weights = {"hrv": 0.6, "sleep": 0.4}
+    total_w = sum(weights[k] for k in comps)
+    return {"score": int(round(sum(comps[k] * weights[k] for k in comps) / total_w)),
+            "basis": sorted(comps.keys()),
+            "hrv_score": comps.get("hrv"), "sleep_score": comps.get("sleep")}
+
+
+def merged_stats():
+    """Fitbit stats with fresh Apple Health data merged over them.
+
+    Preference rules: heart rate goes to the newer reading; steps,
+    workouts and HRV prefer Apple only while the last push is fresh;
+    sleep prefers whichever source has the later wake time. With no
+    Apple push at all this is exactly the old Fitbit response plus
+    data_source/apple_health annotations.
+    """
+    record = load_apple_health()
+    try:
+        stats = get_stats_cached()
+    except Exception:
+        if record is None:
+            raise  # preserve the old behaviour when there's no fallback
+        stats = {"fetched_at": datetime.now(TORONTO).isoformat(),
+                 "timezone": "America/Toronto",
+                 "heart_rate": {"bpm": None, "at": None, "age_seconds": None},
+                 "steps_today": None, "calories_today": None,
+                 "workouts_today": [], "workouts_this_week": 0,
+                 "workouts_this_week_detail": [], "plan_target_per_week": 5,
+                 "sleep": None, "sleep_7night_avg_min": None,
+                 "sleep_error": None, "hrv_today": None,
+                 "hrv_baseline_ms": None, "spo2": None, "weight": None,
+                 "recovery": None}
+    # copy so merging never poisons the Fitbit cache
+    stats = json.loads(json.dumps(stats))
+    sources = {}
+    if record is None:
+        stats["data_source"] = "fitbit"
+        stats["apple_health"] = None
+        stats["sources"] = sources
+        return stats
+
+    payload = record["payload"]
+    age = max(0, int(time.time()) - int(record["received_at"]))
+    fresh = age <= APPLE_FRESH_SECONDS
+    stats["apple_health"] = {
+        "received_at": datetime.fromtimestamp(
+            record["received_at"], TORONTO).isoformat(),
+        "age_seconds": age,
+        "fresh": fresh,
+    }
+    stats["data_source"] = "apple" if fresh else "fitbit"
+
+    # heart rate: newer reading wins, fresh or not
+    a_hr = payload.get("heart_rate")
+    if a_hr:
+        a_at, f_at = _parse_iso(a_hr["at"]), _parse_iso((stats.get("heart_rate") or {}).get("at"))
+        if f_at is None or a_at > f_at:
+            stats["heart_rate"] = {
+                "bpm": a_hr["bpm"], "at": a_hr["at"],
+                "age_seconds": max(0, int((datetime.now(timezone.utc) - a_at).total_seconds())),
+            }
+            sources["heart_rate"] = "apple"
+
+    if fresh:
+        if payload.get("steps_today") is not None:
+            stats["steps_today"] = payload["steps_today"]
+            sources["steps_today"] = "apple"
+        if payload.get("workouts_today") is not None:
+            stats["workouts_today"] = payload["workouts_today"]
+            sources["workouts_today"] = "apple"
+        if payload.get("workouts_this_week") is not None:
+            stats["workouts_this_week"] = payload["workouts_this_week"]
+            sources["workouts_this_week"] = "apple"
+        if payload.get("hrv_ms") is not None:
+            # Apple HRV is SDNN; don't mix it with the Fitbit baseline.
+            stats["hrv_today"] = {
+                "date": datetime.now(TORONTO).date().isoformat(),
+                "avg_ms": payload["hrv_ms"],
+                "deep_rmssd_ms": None,
+                "non_rem_hr": payload.get("resting_heart_rate_bpm"),
+            }
+            stats["hrv_baseline_ms"] = payload.get("hrv_baseline_ms")
+            sources["hrv"] = "apple"
+
+    # sleep: later wake wins (a night's sleep doesn't go stale in 30 min)
+    a_sleep = payload.get("sleep")
+    if a_sleep:
+        f_wake = _parse_iso((stats.get("sleep") or {}).get("wake"))
+        if f_wake is None or _parse_iso(a_sleep["wake"]) >= f_wake:
+            stats["sleep"] = a_sleep
+            if payload.get("sleep_7night_avg_min") is not None:
+                stats["sleep_7night_avg_min"] = payload["sleep_7night_avg_min"]
+            stats["sleep_error"] = None
+            sources["sleep"] = "apple"
+
+    # Apple-only extras, exposed whenever present
+    if payload.get("active_energy_kcal") is not None:
+        stats["active_energy_kcal"] = payload["active_energy_kcal"]
+    if payload.get("resting_heart_rate_bpm") is not None:
+        stats["resting_heart_rate_bpm"] = payload["resting_heart_rate_bpm"]
+
+    stats["recovery"] = _recompute_recovery(stats)
+    stats["sources"] = sources
+    return stats
+
+
 # ---------------------------------------------------------------- http
 
 PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>PulseView — test</title>
@@ -644,14 +925,48 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _authorized(self, parsed):
+        """Access key via ?k= (glasses) or X-PulseView-Key (companion app)."""
+        if not ACCESS_KEY:
+            return True
+        qs = urllib.parse.parse_qs(parsed.query)
+        return (qs.get("k", [None])[0] == ACCESS_KEY
+                or self.headers.get("X-PulseView-Key") == ACCESS_KEY)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path != "/api/apple-health":
+            self._send_json({"error": "not found"}, 404)
+            return
+        if not self._authorized(parsed):
+            self._send_json({"error": "forbidden"}, 403)
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 262144:
+            self._send_json({"error": "bad body size"}, 400)
+            return
+        try:
+            raw = json.loads(self.rfile.read(length).decode("utf-8"))
+            payload = _clean_apple_payload(raw)
+        except (ValueError, UnicodeDecodeError) as e:
+            self._send_json({"error": f"invalid payload: {e}"[:200]}, 400)
+            return
+        record = save_apple_health(payload)
+        self._send_json({"ok": True,
+                         "received_at": datetime.fromtimestamp(
+                             record["received_at"], TORONTO).isoformat(),
+                         "fields": sorted(payload.keys())})
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         # Optional access key (hosted mode): / and /api/stats need ?k=<key>.
         # /oauth/* is exempt — Google redirects back without the key.
-        if ACCESS_KEY and path in ("/", "/api/stats", "/debug"):
-            qs = urllib.parse.parse_qs(parsed.query)
-            if qs.get("k", [None])[0] != ACCESS_KEY:
+        if path in ("/", "/api/stats", "/debug", "/api/apple-health"):
+            if not self._authorized(parsed):
                 self._send_json({"error": "forbidden"}, 403)
                 return
         if path == "/":
@@ -700,16 +1015,31 @@ class Handler(BaseHTTPRequestHandler):
                             'You can close this tab. <a href="/">See your stats</a></p>')
         elif path == "/api/stats":
             try:
-                self._send_json(get_stats_cached())
+                self._send_json(merged_stats())
             except Exception as e:
                 self._send_json({"error": str(e)[:300]}, 500)
+        elif path == "/api/apple-health":
+            record = load_apple_health()
+            if record is None:
+                self._send_json({"received_at": None, "payload": None})
+            else:
+                self._send_json({
+                    "received_at": datetime.fromtimestamp(
+                        record["received_at"], TORONTO).isoformat(),
+                    "age_seconds": max(0, int(time.time()) - int(record["received_at"])),
+                    "payload": record["payload"],
+                })
         elif path == "/api/status":
             tokens = load_tokens()
+            record = load_apple_health()
             self._send_json({
                 "authorized": bool(tokens),
                 "token_expires_at": tokens.get("expires_at") if tokens else None,
                 "has_refresh_token": bool(tokens and tokens.get("refresh_token")),
                 "cache_age_seconds": int(time.time() - _cache["at"]) if _cache["data"] else None,
+                "apple_health_age_seconds": (
+                    max(0, int(time.time()) - int(record["received_at"]))
+                    if record else None),
             })
         else:
             self._send_json({"error": "not found"}, 404)
